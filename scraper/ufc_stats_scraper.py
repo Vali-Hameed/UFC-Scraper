@@ -6,8 +6,6 @@ from datetime import datetime
 from typing import List, Dict, Any
 import time
 import requests
-import re
-from scraper.ufc_com_scraper import get_all_ufc_com_tiers
 
 from client.api_client import ApiClient
 
@@ -76,11 +74,8 @@ class UFCStatsScraper:
         browser.close()
         return events_data
 
-    def scrape_fight_card(self, p, event_url: str, event_status: str = "COMPLETED", ufc_com_tiers: dict = None) -> List[Dict[str, Any]]:
+    def scrape_fight_card(self, p, event_url: str, event_status: str = "COMPLETED") -> List[Dict[str, Any]]:
         """Scrape the fights for a specific event URL."""
-        if ufc_com_tiers is None:
-            ufc_com_tiers = {}
-        event_url = urljoin(self.base_url, event_url.strip())
         event_url = urljoin(self.base_url, event_url.strip())
         logger.info(f"Scraping fight card from {event_url}...")
         
@@ -164,18 +159,6 @@ class UFCStatsScraper:
                 "fighter2Url": fighter2_url,
                 "status": fight_status
             })
-            
-        for i, f in enumerate(fights_data):
-            # Check UFC.com dictionary by full name lowercased
-            f1_lower = f["fighter1Name"].lower()
-            f2_lower = f["fighter2Name"].lower()
-            
-            if f1_lower in ufc_com_tiers:
-                f["cardTier"] = ufc_com_tiers[f1_lower]
-            elif f2_lower in ufc_com_tiers:
-                f["cardTier"] = ufc_com_tiers[f2_lower]
-            else:
-                f["cardTier"] = None
             
         browser.close()
         return fights_data
@@ -313,22 +296,14 @@ def run_scraper_job():
             
             # --- ESPN Exact Time Merge ---
             logger.info("Fetching exact times from ESPN API...")
-            ESPN_HEADERS = {
-                'User-Agent': 'curl/8.4.0',
-                'Accept': 'application/json',
-                'Accept-Language': 'en-US,en;q=0.9',
-            }
             try:
                 current_year = datetime.now().year
                 espn_events = []
                 for year in [current_year, current_year + 1]:
                     url = f'https://site.api.espn.com/apis/site/v2/sports/mma/ufc/scoreboard?dates={year}'
-                    r = requests.get(url, headers=ESPN_HEADERS, timeout=10)
+                    r = requests.get(url, timeout=10)
                     if r.status_code == 200:
-                        try:
-                            espn_events.extend(r.json().get('events', []))
-                        except ValueError:
-                            logger.warning(f"ESPN returned non-JSON response for {year}")
+                        espn_events.extend(r.json().get('events', []))
                     else:
                         logger.warning(f"Failed to fetch ESPN events for {year}. Status code: {r.status_code}")
                 
@@ -375,16 +350,10 @@ def run_scraper_job():
                 logger.warning(f"Failed to fetch exact time from ESPN API: {e}")
             # ------------------------------
             
-            # --- UFC.com Exact Tiers ---
-            logger.info("Fetching explicit card tiers from UFC.com...")
-            ufc_com_tiers_mapping = get_all_ufc_com_tiers()
-            logger.info(f"Fetched {len(ufc_com_tiers_mapping)} fighter tier mappings from UFC.com")
-            # ---------------------------
-            
             fights_updated = 0
             for recent_event in events_to_process:
                 # 1. Scrape fight card first to determine true event status
-                fights = scraper.scrape_fight_card(p, recent_event['url'], recent_event['status'], ufc_com_tiers_mapping)
+                fights = scraper.scrape_fight_card(p, recent_event['url'], recent_event['status'])
                 logger.info(f"Scraped {len(fights)} fights for {recent_event['name']}")
                 
                 # Determine if the event is truly completed by checking the main event
