@@ -22,7 +22,8 @@ This is the standalone Python microservice responsible for scraping UFC events, 
 
 ## ✨ Key Features
 
-- **Automated Scraping**: Scheduled via cron to run nightly and before events.
+- **Automated Scraping**: Scheduled via cron to run nightly and before events, pulling exact UTC event start times from `ufc.com/events` (with ESPN API fallback).
+- **Lightweight Live Fallback**: Exposes a fast single-card `/trigger/live` endpoint invoked automatically by the backend during live events if upstream live feeds are unavailable.
 - **Historical Backfilling**: Exposes an endpoint to trigger historical event scraping and resolve time-travel bugs.
 - **Data Extracted**: Events, Fights, Results, and detailed Fighter Stats (matching the columns required by the ML model based on `ufc-master.csv`).
 - **Secure Integration**: Authenticates with the Spring Boot backend using the `X-Scraper-Key` header.
@@ -78,7 +79,8 @@ uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 ## 🔌 API Endpoints
 
 - `GET /fighters`: Retrieves a structured JSON roster of active and inactive fighters grouped by weight class.
-- `POST /trigger`: Manually starts the scraping job in the background.
+- `POST /trigger`: Manually starts the full scraping job in the background.
+- `POST /trigger/live`: Fast single-event fight card scrape (`?eventName=...`) used as automatic live fallback.
 - `POST /trigger/historical`: Triggers a one-off historical scraper job to backfill past events.
 - `GET /health`: Health check endpoint (explicitly supports `HEAD` requests).
 
