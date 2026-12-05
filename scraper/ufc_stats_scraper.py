@@ -1,15 +1,167 @@
 import logging
+import re
+import threading
+import unicodedata
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
-from datetime import datetime
-from typing import List, Dict, Any
+from datetime import datetime, timezone
+from typing import List, Dict, Any, Optional
 import time
 import requests
 
 from client.api_client import ApiClient
 
 logger = logging.getLogger(__name__)
+
+_live_scrape_lock = threading.Lock()
+
+GENERIC_EVENT_WORDS = {
+    'fight', 'night', 'edition', 'live', 'road', 'ufc', 'freedom', 'vs', 'event', 'series'
+}
+
+
+def _normalize_text(text: str) -> str:
+    if not text:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", text)
+    ascii_only = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9\s]", " ", ascii_only.lower()).strip()
+
+
+def _extract_event_tokens(text: str) -> set:
+    norm = _normalize_text(text)
+    return {w for w in norm.split() if len(w) >= 3 and w not in GENERIC_EVENT_WORDS}
+
+
+def _events_match(ev_name: str, cand_name: str) -> bool:
+    ev_norm = _normalize_text(ev_name)
+    cand_norm = _normalize_text(cand_name)
+    ev_num = re.search(r'\b(\d{3})\b', ev_norm)
+    cand_num = re.search(r'\b(\d{3})\b', cand_norm)
+    if ev_num and cand_num:
+        return ev_num.group(1) == cand_num.group(1)
+    ev_words = _extract_event_tokens(ev_norm)
+    cand_words = _extract_event_tokens(cand_norm)
+    return bool(ev_words and cand_words and ev_words.intersection(cand_words))
+
+
+def _is_midnight_utc(iso_str: Optional[str]) -> bool:
+    return bool(iso_str and iso_str.endswith("T00:00:00Z"))
+
+
+def fetch_ufc_com_event_times() -> List[Dict[str, str]]:
+    """Fetch exact UTC start timestamps for upcoming/recent events from UFC.com."""
+    results: List[Dict[str, str]] = []
+    try:
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+        }
+        r = requests.get('https://www.ufc.com/events', headers=headers, timeout=15)
+        if r.status_code != 200:
+            logger.warning(f"UFC.com events page returned status {r.status_code}")
+            return results
+
+        soup = BeautifulSoup(r.text, 'html.parser')
+        for card in soup.select('.c-card-event--result'):
+            headline_el = card.select_one('.c-card-event--result__headline')
+            date_el = card.select_one('.c-card-event--result__date')
+            link_el = card.select_one('a[href]')
+            if not date_el:
+                continue
+
+            timestamps = []
+            for attr in ('data-early-card-timestamp', 'data-prelims-card-timestamp', 'data-main-card-timestamp'):
+                raw = (date_el.get(attr) or '').strip()
+                if raw.isdigit():
+                    timestamps.append(int(raw))
+            if not timestamps:
+                continue
+
+            earliest_ts = min(timestamps)
+            iso_utc = datetime.fromtimestamp(earliest_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            headline = headline_el.text.strip() if headline_el else ""
+            href_slug = (link_el.get('href') or '').replace('-', ' ').replace('/', ' ') if link_el else ""
+            combined_name = f"{headline} {href_slug}".strip()
+            results.append({
+                "name": combined_name,
+                "headline": headline,
+                "eventDate": iso_utc,
+            })
+    except Exception as e:
+        logger.warning(f"Failed to fetch exact times from UFC.com: {e}")
+    return results
+
+
+def apply_exact_event_times(events_to_process: List[Dict[str, Any]]) -> None:
+    """Enrich eventDate values with exact UTC start times from UFC.com (primary) and ESPN (fallback)."""
+    # --- 1. Primary: UFC.com exact Unix timestamps ---
+    logger.info("Fetching exact event start times from UFC.com...")
+    ufc_com_events = fetch_ufc_com_event_times()
+    matched_count = 0
+    for ufc_ev in ufc_com_events:
+        ufc_date_str = ufc_ev['eventDate']
+        ufc_date_obj = datetime.strptime(ufc_date_str[:10], "%Y-%m-%d")
+        for ev in events_to_process:
+            if not ev.get('eventDate') or not _is_midnight_utc(ev['eventDate']):
+                continue
+            ev_date_obj = datetime.strptime(ev['eventDate'][:10], "%Y-%m-%d")
+            if abs((ufc_date_obj - ev_date_obj).days) <= 2 and _events_match(ev.get('name', ''), ufc_ev['name']):
+                logger.info(f"Matched UFC.com exact time for {ev['name']} ({ufc_ev['headline']}): {ufc_date_str}")
+                ev['eventDate'] = ufc_date_str
+                matched_count += 1
+                break
+
+    # --- 2. Secondary fallback: ESPN API (only for events still lacking an exact time) ---
+    unmatched = [ev for ev in events_to_process if ev.get('eventDate') and _is_midnight_utc(ev['eventDate'])]
+    if not unmatched:
+        logger.info(f"All {matched_count} events matched exact start times via UFC.com; skipping ESPN fallback.")
+        return
+
+    logger.info(f"{len(unmatched)} event(s) still need exact times; attempting ESPN API fallback...")
+    espn_headers = {
+        'User-Agent': 'curl/8.4.0',
+        'Accept': 'application/json',
+        'Accept-Language': 'en-US,en;q=0.9',
+    }
+    try:
+        current_year = datetime.now().year
+        espn_events = []
+        for year in [current_year, current_year + 1]:
+            url = f'https://site.api.espn.com/apis/site/v2/sports/mma/ufc/scoreboard?dates={year}'
+            r = requests.get(url, headers=espn_headers, timeout=10)
+            if r.status_code == 200:
+                try:
+                    espn_events.extend(r.json().get('events', []))
+                except ValueError:
+                    logger.warning(f"ESPN returned non-JSON response for {year}")
+            else:
+                logger.warning(f"Failed to fetch ESPN events for {year}. Status code: {r.status_code}")
+
+        for espn_ev in espn_events:
+            espn_exact_date = espn_ev.get('date')
+            if not espn_exact_date:
+                continue
+            try:
+                parsed_espn_time = datetime.strptime(espn_exact_date, "%Y-%m-%dT%H:%MZ")
+                espn_exact_date = parsed_espn_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+            except ValueError:
+                pass
+            espn_date_obj = datetime.strptime(espn_exact_date[:10], "%Y-%m-%d")
+
+            for ev in unmatched:
+                if not _is_midnight_utc(ev.get('eventDate')):
+                    continue
+                ev_date_obj = datetime.strptime(ev['eventDate'][:10], "%Y-%m-%d")
+                if abs((espn_date_obj - ev_date_obj).days) <= 2 and _events_match(ev.get('name', ''), espn_ev.get('name', '')):
+                    logger.info(f"Matched ESPN fallback time for {ev['name']} (ESPN: {espn_ev.get('name')}): {espn_exact_date}")
+                    ev['eventDate'] = espn_exact_date
+                    break
+    except Exception as e:
+        logger.warning(f"Failed to fetch exact time from ESPN API fallback: {e}")
 
 class UFCStatsScraper:
     def __init__(self):
@@ -294,61 +446,9 @@ def run_scraper_job():
             events_to_process = upcoming_events[:5] + completed_events[:1]
             logger.info(f"Scraped {len(upcoming_events) + len(completed_events)} total events. Processing {len(events_to_process)} events.")
             
-            # --- ESPN Exact Time Merge ---
-            logger.info("Fetching exact times from ESPN API...")
-            try:
-                current_year = datetime.now().year
-                espn_events = []
-                for year in [current_year, current_year + 1]:
-                    url = f'https://site.api.espn.com/apis/site/v2/sports/mma/ufc/scoreboard?dates={year}'
-                    r = requests.get(url, timeout=10)
-                    if r.status_code == 200:
-                        espn_events.extend(r.json().get('events', []))
-                    else:
-                        logger.warning(f"Failed to fetch ESPN events for {year}. Status code: {r.status_code}")
-                
-                for espn_ev in espn_events:
-                    espn_exact_date = espn_ev.get('date') # e.g. "2026-06-06T21:00Z"
-                    espn_name = espn_ev.get('name', '').lower().replace(':', '').replace('-', ' ')
-                    
-                    if espn_exact_date:
-                        try:
-                            parsed_espn_time = datetime.strptime(espn_exact_date, "%Y-%m-%dT%H:%MZ")
-                            espn_exact_date = parsed_espn_time.strftime("%Y-%m-%dT%H:%M:%SZ")
-                        except ValueError:
-                            pass
-                        espn_date_obj = datetime.strptime(espn_exact_date[:10], "%Y-%m-%d")
-                        
-                        import re
-                        espn_num = re.search(r'\b(\d{3})\b', espn_name)
-                        espn_words = set(w for w in espn_name.split() if len(w) >= 3 and w not in ['fight', 'night', 'edition', 'live', 'road', 'ufc', 'freedom', 'vs', 'vs.'])
-                        
-                        # match with events_to_process
-                        for ev in events_to_process:
-                            if ev.get('eventDate'):
-                                ev_date_obj = datetime.strptime(ev['eventDate'][:10], "%Y-%m-%d")
-                                # Match if the dates are within 2 days
-                                if abs((espn_date_obj - ev_date_obj).days) <= 2:
-                                    ev_name = ev.get('name', '').lower().replace(':', '').replace('-', ' ')
-                                    ev_num = re.search(r'\b(\d{3})\b', ev_name)
-                                    ev_words = set(w for w in ev_name.split() if len(w) >= 3 and w not in ['fight', 'night', 'edition', 'live', 'road', 'ufc', 'freedom', 'vs', 'vs.'])
-                                    
-                                    # Name matching: either exact number match OR word overlap
-                                    is_match = False
-                                    if ev_num and espn_num:
-                                        if ev_num.group(1) == espn_num.group(1):
-                                            is_match = True
-                                    elif not ev_num and not espn_num and ev_words.intersection(espn_words):
-                                        # Only use word overlap when neither side has a 3-digit number
-                                        is_match = True
-                                        
-                                    if is_match:
-                                        logger.info(f"Matched ESPN exact time for event {ev['name']} (ESPN: {espn_ev.get('name')}): {espn_exact_date}")
-                                        ev['eventDate'] = espn_exact_date
-                                        break
-            except Exception as e:
-                logger.warning(f"Failed to fetch exact time from ESPN API: {e}")
-            # ------------------------------
+            # --- Exact Event Start Time Merge (UFC.com primary, ESPN fallback) ---
+            apply_exact_event_times(events_to_process)
+            # --------------------------------------------------------------------
             
             fights_updated = 0
             for recent_event in events_to_process:
@@ -454,3 +554,90 @@ def run_historical_scraper_job():
         logger.info(f"Historical scrape completed successfully in {end_time - start_time}! Processed {len(completed_events)} events and {fights_updated} fights.")
     except Exception as e:
         logger.error(f"Historical scraper job failed: {e}", exc_info=True)
+
+
+def run_live_scraper_job(event_name: Optional[str] = None):
+    """Lightweight single-event live scrape used as fallback when ESPN live polling fails."""
+    if not _live_scrape_lock.acquire(blocking=False):
+        logger.info("Live scraper job already running; skipping overlapping trigger.")
+        return
+
+    logger.info(f"Starting lightweight live UFC scraper job (event_name={event_name})...")
+    start_time = datetime.now()
+    scraper = UFCStatsScraper()
+
+    try:
+        with sync_playwright() as p:
+            upcoming_events = scraper.scrape_events(p, scraper.upcoming_url, "UPCOMING")
+            completed_events = scraper.scrape_events(p, scraper.completed_url, "COMPLETED")
+            candidates = upcoming_events[:5] + completed_events[:2]
+
+            target_event = None
+            if event_name:
+                # 1. Exact case-insensitive match
+                for ev in candidates:
+                    if ev.get('name', '').strip().lower() == event_name.strip().lower():
+                        target_event = ev
+                        break
+                # 2. Token / UFC number match
+                if target_event is None:
+                    for ev in candidates:
+                        if _events_match(ev.get('name', ''), event_name):
+                            target_event = ev
+                            break
+
+            # 3. Fallback: pick event closest to today (within 36 hours)
+            if target_event is None:
+                now_utc = datetime.now(timezone.utc)
+                best_diff = None
+                for ev in candidates:
+                    if not ev.get('eventDate'):
+                        continue
+                    try:
+                        ev_dt = datetime.strptime(ev['eventDate'][:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                        diff_hours = abs((now_utc - ev_dt).total_seconds()) / 3600.0
+                        if diff_hours <= 36 and (best_diff is None or diff_hours < best_diff):
+                            best_diff = diff_hours
+                            target_event = ev
+                    except Exception:
+                        continue
+
+            if target_event is None:
+                logger.info("No matching active event found on UFCStats for live scrape.")
+                return
+
+            apply_exact_event_times([target_event])
+            fights = scraper.scrape_fight_card(p, target_event['url'], target_event['status'])
+            logger.info(f"Live scrape fetched {len(fights)} fights for {target_event['name']}")
+
+            if fights:
+                main_winner = fights[0].get('resultWinner')
+                if main_winner:
+                    target_event['status'] = "COMPLETED"
+                elif target_event['status'] == "COMPLETED":
+                    target_event['status'] = "UPCOMING"
+
+            saved_events = scraper.api_client.post_events([target_event])
+            db_event_id = None
+            if saved_events and isinstance(saved_events, list) and len(saved_events) > 0:
+                db_event_id = saved_events[0].get('id')
+
+            if db_event_id:
+                for f in fights:
+                    f['eventId'] = db_event_id
+
+            scraper.api_client.post_fights(fights)
+            logger.info(f"Live scraper job finished for {target_event['name']} in {datetime.now() - start_time}")
+    except Exception as e:
+        logger.error(f"Live scraper job failed: {e}", exc_info=True)
+        end_time = datetime.now()
+        scraper.api_client.post_logs({
+            "startedAt": start_time.isoformat() + "Z",
+            "completedAt": end_time.isoformat() + "Z",
+            "eventsFound": 0,
+            "fightsUpdated": 0,
+            "status": "FAILED",
+            "errorMessage": f"[LIVE] {e}"
+        })
+    finally:
+        _live_scrape_lock.release()

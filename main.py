@@ -1,11 +1,12 @@
 from fastapi import FastAPI, BackgroundTasks, HTTPException
+from typing import Optional
 import logging
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 import os
 from dotenv import load_dotenv
 
-from scraper.ufc_stats_scraper import run_scraper_job
+from scraper.ufc_stats_scraper import run_scraper_job, run_live_scraper_job
 
 load_dotenv()
 
@@ -61,6 +62,12 @@ def trigger_historical_scrape(background_tasks: BackgroundTasks):
     from scraper.ufc_stats_scraper import run_historical_scraper_job
     background_tasks.add_task(run_historical_scraper_job)
     return {"message": "Historical scraper job triggered in the background"}
+
+@app.post("/trigger/live")
+def trigger_live_scrape(background_tasks: BackgroundTasks, eventName: Optional[str] = None):
+    """Trigger a fast single-event live fight card scrape as fallback when ESPN is unavailable."""
+    background_tasks.add_task(run_live_scraper_job, eventName)
+    return {"message": "Live scraper job triggered in the background", "eventName": eventName}
 
 @app.get("/health")
 @app.head("/health")
