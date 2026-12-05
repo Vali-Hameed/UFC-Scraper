@@ -442,8 +442,8 @@ def run_scraper_job():
             upcoming_events = scraper.scrape_events(p, scraper.upcoming_url, "UPCOMING")
             completed_events = scraper.scrape_events(p, scraper.completed_url, "COMPLETED")
             
-            # Process the top 6 events (Upcoming + 1 Completed)            
-            events_to_process = upcoming_events[:5] + completed_events[:1]
+            # Process the top 7 events (5 Upcoming + 2 Completed so the previous completed card stays accurate during live events)
+            events_to_process = upcoming_events[:5] + completed_events[:2]
             logger.info(f"Scraped {len(upcoming_events) + len(completed_events)} total events. Processing {len(events_to_process)} events.")
             
             # --- Exact Event Start Time Merge (UFC.com primary, ESPN fallback) ---
